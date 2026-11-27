@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -456,11 +457,44 @@ func (s *Web115Service) newClientWithContext(ctx context.Context, cookie string,
 		SetHeader("sec-ch-ua-mobile", "?0").
 		SetHeader("sec-ch-ua-platform", `"macOS"`)
 
-	if err := client.CookieCheck(); err != nil {
+	if err := check115CookieOnline(client); err != nil {
+		if errors.Is(err, ErrWeb115CookieCheckTransient) {
+			return nil, fmt.Errorf("115 Cookie 探活请求失败(网络/风控，不代表 Cookie 失效): %w", err)
+		}
 		return nil, fmt.Errorf("115 Cookie 无效: %w", err)
 	}
 
 	return client, nil
+}
+
+// ErrWeb115CookieCheckTransient 探活请求本身失败（网络错误、超时、HTTP 非 2xx、返回非 JSON 的风控页等），
+// 无法判断 cookie 是否在线。与 driver.ErrBadCookie（115 明确返回 state=false）区分开。
+var ErrWeb115CookieCheckTransient = errors.New("115 Cookie 探活请求异常")
+
+// check115CookieOnline 等价于 driver.CookieCheck，但不吞掉请求错误：
+// driver 版本会把任何网络/解析失败都报成 "bad cookie"，导致定时任务在 115 偶发抖动时误判 cookie 失效。
+func check115CookieOnline(client *driver.Pan115Client) error {
+	result := struct {
+		State bool `json:"state"`
+	}{}
+	resp, err := client.NewRequest().
+		SetQueryParam("_", driver.NowMilli().String()).
+		ForceContentType("application/json").
+		SetResult(&result).
+		Get(driver.ApiStatusCheck)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrWeb115CookieCheckTransient, err)
+	}
+	if resp == nil {
+		return fmt.Errorf("%w: 空响应", ErrWeb115CookieCheckTransient)
+	}
+	if resp.IsError() {
+		return fmt.Errorf("%w: HTTP %d", ErrWeb115CookieCheckTransient, resp.StatusCode())
+	}
+	if !result.State {
+		return driver.ErrBadCookie
+	}
+	return nil
 }
 
 func (s *Web115Service) BatchRename(client *driver.Pan115Client, renameMap map[string]string) error {

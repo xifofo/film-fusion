@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -68,6 +69,9 @@ func (s *Web115Service) RefreshCookieByApp(oldCookie string, app driver.LoginApp
 	// 旧 cookie 的 client，用于自动 scan / confirm（NewClient 内部已做 CookieCheck，确认在线）
 	oldClient, err := s.NewClient(oldCookie)
 	if err != nil {
+		if errors.Is(err, ErrWeb115CookieCheckTransient) {
+			return "", fmt.Errorf("旧 cookie 探活请求失败，暂时无法续期: %w", err)
+		}
 		return "", fmt.Errorf("旧 cookie 无效，无法续期: %w", err)
 	}
 	oldClient.Client.SetTimeout(web115ReloginTimeout)

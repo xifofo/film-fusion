@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"film-fusion/app/config"
 	"film-fusion/app/database"
 	"film-fusion/app/logger"
@@ -22,6 +23,8 @@ const (
 	Web115CookieErrorRetryDelay = 6 * time.Hour
 	// Web115CookieNotificationRetryInterval 通知渠道临时不可用时的重试间隔，避免每次探活都重复请求。
 	Web115CookieNotificationRetryInterval = 1 * time.Hour
+	// web115CookieTransientFailLimit 探活请求连续多少轮异常（网络/风控，非明确失效）后才按失效处理并告警。
+	web115CookieTransientFailLimit = 3
 	// web115KeepAliveConfigKey cookie 保活元数据在 CloudStorage.Config(JSON) 中的键名
 	web115KeepAliveConfigKey = "cookie_keepalive"
 	// UseDefaultReloginApp 清除单存储覆盖，使其跟随全局默认自动续期端。
@@ -40,7 +43,17 @@ type web115KeepAliveMeta struct {
 	LastError     string     `json:"last_error,omitempty"`      // 最近一次错误信息
 	LastAlertAt   *time.Time `json:"last_alert_at,omitempty"`   // 本轮 Cookie 失效告警成功发送时间
 	LastAlertTry  *time.Time `json:"last_alert_try,omitempty"`  // 本轮 Cookie 失效告警最近尝试时间
+	// LastRefreshTry 上次尝试换端续期的时间（无论成败），用于 cookie 在线但续期失败时的退避。
+	LastRefreshTry *time.Time `json:"last_refresh_try,omitempty"`
+	// TransientFails 连续探活请求异常的轮数（网络错误/超时/风控页），探活成功或明确结果后清零。
+	TransientFails int `json:"transient_fails,omitempty"`
 }
+
+// web115CookieProbeAttempts / web115CookieProbeRetryDelay 单轮探活内的重试，过滤 115 接口的瞬时抖动。
+var (
+	web115CookieProbeAttempts   = 3
+	web115CookieProbeRetryDelay = 20 * time.Second
+)
 
 // Web115CookieStatus 对外暴露的 cookie 保活状态
 type Web115CookieStatus struct {
@@ -164,20 +177,38 @@ func (s *Web115KeepAliveService) keepAliveOne(storage *model.CloudStorage) {
 		return
 	}
 
-	// 探活当前 cookie
-	if _, err := s.web115Svc.NewClient(storage.Cookie); err != nil {
+	// 探活当前 cookie（带重试）
+	err := s.probeCookie(storage.Cookie)
+	if err != nil && errors.Is(err, ErrWeb115CookieCheckTransient) {
+		// 探活请求本身失败（网络/超时/风控页），并不能说明 cookie 失效：先记下，下轮再试，
+		// 只有连续多轮都探不通才按失效处理，避免 115 偶发抖动时误报“Cookie 失效”。
+		meta.TransientFails++
+		if meta.TransientFails < web115CookieTransientFailLimit {
+			meta.LastCheckAt = &now
+			meta.LastError = err.Error()
+			meta.LastResult = fmt.Sprintf("探活请求异常（连续 %d 次），下轮重试", meta.TransientFails)
+			s.saveMeta(storage, root, meta)
+			s.logger.Warnf("存储[%s]的 115 cookie 探活请求异常(第 %d 次)，暂不判定失效: %v", storage.StorageName, meta.TransientFails, err)
+			return
+		}
+	}
+	if err != nil {
 		// cookie 已失效，尝试抢救性续期（大概率失败，但趁可能的残余在线状态试一次）
 		s.logger.Warnf("存储[%s]的 115 cookie 探活失败，尝试抢救续期: %v", storage.StorageName, err)
-		s.tryRefresh(storage, &meta, root, "cookie 探活失败，抢救续期")
+		s.tryRefresh(storage, &meta, root, "cookie 探活失败，抢救续期", false)
 		if !meta.Healthy {
 			s.notifyInvalidCookie(storage.ID, err)
 		}
 		return
 	}
+	meta.TransientFails = 0
 
-	// cookie 在线：到续期周期则换端续期，否则仅记录心跳
-	if meta.LastRefreshAt == nil || now.Sub(*meta.LastRefreshAt) >= Web115CookieRefreshInterval {
-		s.tryRefresh(storage, &meta, root, "定期换端续期")
+	// cookie 在线：到续期周期则换端续期（续期失败后按退避时长重试），否则仅记录心跳
+	refreshDue := meta.LastRefreshAt == nil || now.Sub(*meta.LastRefreshAt) >= Web115CookieRefreshInterval
+	refreshBackoff := meta.LastRefreshTry != nil && now.Sub(*meta.LastRefreshTry) < Web115CookieErrorRetryDelay &&
+		(meta.LastRefreshAt == nil || meta.LastRefreshTry.After(*meta.LastRefreshAt))
+	if refreshDue && !refreshBackoff {
+		s.tryRefresh(storage, &meta, root, "定期换端续期", true)
 		return
 	}
 
@@ -190,20 +221,56 @@ func (s *Web115KeepAliveService) keepAliveOne(storage *model.CloudStorage) {
 	s.logger.Debugf("存储[%s]的 115 cookie 心跳正常", storage.StorageName)
 }
 
+// probeCookie 探活 cookie，失败时短暂等待后重试，返回最后一次的错误。
+func (s *Web115KeepAliveService) probeCookie(cookie string) error {
+	var err error
+	for attempt := 1; attempt <= web115CookieProbeAttempts; attempt++ {
+		if _, err = s.web115Svc.NewClient(cookie); err == nil {
+			return nil
+		}
+		if attempt == web115CookieProbeAttempts {
+			break
+		}
+		select {
+		case <-time.After(web115CookieProbeRetryDelay):
+		case <-s.stopChan:
+			return err
+		}
+	}
+	return err
+}
+
 // tryRefresh 执行一次换端续期，成功回写 cookie + 元数据，失败仅落地告警。全程不触碰 Status。
-func (s *Web115KeepAliveService) tryRefresh(storage *model.CloudStorage, meta *web115KeepAliveMeta, root map[string]json.RawMessage, reason string) {
+// cookieOnline=true 表示调用前已确认旧 cookie 在线：此时续期失败不把 cookie 标成失效（它仍可用），只记录错误并退避重试。
+func (s *Web115KeepAliveService) tryRefresh(storage *model.CloudStorage, meta *web115KeepAliveMeta, root map[string]json.RawMessage, reason string, cookieOnline bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	// 定时任务持有的是本轮开始时的快照；期间若手动续期已换发新 cookie（旧的随之下线），
+	// 继续用快照里的旧 cookie 必然得到 "bad cookie"。这里以数据库中的最新 cookie 为准。
+	if storage.ID > 0 && database.DB != nil {
+		var latest model.CloudStorage
+		if err := database.DB.Select("id", "cookie").First(&latest, storage.ID).Error; err == nil &&
+			strings.TrimSpace(latest.Cookie) != "" {
+			storage.Cookie = latest.Cookie
+		}
+	}
 
 	now := time.Now()
 	app := s.resolveReloginApp(meta.App)
 	meta.LastCheckAt = &now
+	meta.LastRefreshTry = &now
 
 	newCookie, err := s.web115Svc.RefreshCookieByApp(storage.Cookie, app)
 	if err != nil {
-		meta.Healthy = false
 		meta.LastError = err.Error()
-		meta.LastResult = reason + "失败"
+		if cookieOnline {
+			meta.Healthy = true
+			meta.LastResult = reason + "失败（当前 cookie 仍在线，稍后重试）"
+		} else {
+			meta.Healthy = false
+			meta.LastResult = reason + "失败"
+		}
 		s.logger.Errorf("存储[%s]的 115 cookie 续期失败(%s): %v", storage.StorageName, reason, err)
 		s.saveMeta(storage, root, *meta)
 		return
@@ -211,6 +278,7 @@ func (s *Web115KeepAliveService) tryRefresh(storage *model.CloudStorage, meta *w
 
 	meta.Healthy = true
 	meta.LastError = ""
+	meta.TransientFails = 0
 	meta.LastRefreshAt = &now
 	meta.LastResult = reason + "成功"
 	clearWeb115CookieAlert(meta)
@@ -361,7 +429,7 @@ func (s *Web115KeepAliveService) ManualRefresh(storageID, userID uint, app strin
 
 	meta, root := loadKeepAliveMeta(storage.Config)
 	applyReloginAppPreference(&meta, app)
-	s.tryRefresh(&storage, &meta, root, "手动续期")
+	s.tryRefresh(&storage, &meta, root, "手动续期", false)
 
 	if !meta.Healthy {
 		return &storage, fmt.Errorf("%s", firstNonEmptyKeepAlive(meta.LastError, "续期失败"))
