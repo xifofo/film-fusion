@@ -1,11 +1,14 @@
-// 115 扫码会话与状态读取；SDK 负责上游协议，凭据交换和资料保存见 auth_115_account.go。
+// 115 扫码会话与状态读取；凭据交换和资料保存见 auth_115_account.go。
 package handler
 
 import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -22,8 +25,9 @@ import (
 
 // Auth115Handler 115授权处理器
 type Auth115Handler struct {
-	config *config.Config
-	logger *logger.Logger
+	config       *config.Config
+	logger       *logger.Logger
+	statusClient http.Client
 }
 
 // NewAuth115Handler 创建115授权处理器
@@ -31,6 +35,8 @@ func NewAuth115Handler(cfg *config.Config, log *logger.Logger) *Auth115Handler {
 	return &Auth115Handler{
 		config: cfg,
 		logger: log,
+		// 115 在没有状态变化时会长轮询约 30 秒，给响应传输留出余量。
+		statusClient: http.Client{Timeout: 45 * time.Second},
 	}
 }
 
@@ -96,6 +102,8 @@ var (
 )
 
 type authSession struct {
+	// 最近收到的扫码状态，由 authSessionsMu 保护；空轮询沿用此值。
+	lastStatus   int
 	DeviceCode   *sdk115.AuthDeviceCodeResp
 	CodeVerifier string
 	ClientID     string
@@ -170,6 +178,64 @@ func (h *Auth115Handler) GetQrCode(c *gin.Context) {
 	}, "请使用115手机客户端扫描二维码")
 }
 
+var qrStatusMessages = map[int]string{
+	-2: "已取消登录",
+	-1: "二维码已过期",
+	0:  "等待扫码",
+	1:  "扫码成功，等待确认",
+	2:  "确认登录成功",
+}
+
+// fetchQRStatus 直接读取 115 的 JSON 正文，兼容 text/plain 响应头。成功的空轮询返回 nil。
+func (h *Auth115Handler) fetchQRStatus(ctx context.Context, device *sdk115.AuthDeviceCodeResp) (*int, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sdk115.ApiQrCodeStatus, nil)
+	if err != nil {
+		return nil, err
+	}
+	query := req.URL.Query()
+	query.Set("uid", device.UID)
+	query.Set("time", strconv.FormatInt(device.Time, 10))
+	query.Set("sign", device.Sign)
+	req.URL.RawQuery = query.Encode()
+
+	resp, err := h.statusClient.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		// HTTP 错误可能携带含签名的完整请求 URL。
+		return nil, errors.New("115 扫码状态请求失败")
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("115 扫码状态接口返回 HTTP %d", resp.StatusCode)
+	}
+
+	const maxBody = 64 << 10
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil || len(raw) > maxBody {
+		return nil, errors.New("无法读取 115 扫码状态响应")
+	}
+	var result sdk115.AuthResp[map[string]json.RawMessage]
+	if err := json.Unmarshal(raw, &result); err != nil {
+		return nil, errors.New("115 扫码状态响应格式错误")
+	}
+	if result.State != 1 || result.Code != 0 || result.Errno != 0 || result.Error != "" || result.Data == nil {
+		return nil, fmt.Errorf("115 扫码状态无效 (state=%d, code=%d, errno=%d)", result.State, result.Code, result.Errno)
+	}
+	if len(result.Data) == 0 {
+		return nil, nil
+	}
+	var status *int
+	if err := json.Unmarshal(result.Data["status"], &status); err != nil || status == nil {
+		return nil, errors.New("115 扫码状态缺失或格式错误")
+	}
+	if _, ok := qrStatusMessages[*status]; !ok {
+		return nil, fmt.Errorf("未知的 115 扫码状态 %d", *status)
+	}
+	return status, nil
+}
+
 // CheckStatus 检查授权状态
 func (h *Auth115Handler) CheckStatus(c *gin.Context) {
 	var req Auth115StatusRequest
@@ -183,36 +249,25 @@ func (h *Auth115Handler) CheckStatus(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 30*time.Second)
-	defer cancel()
-	status, err := sdk115.New().QrCodeStatus(ctx, session.DeviceCode.UID, strconv.FormatInt(session.DeviceCode.Time, 10), session.DeviceCode.Sign)
+	reported, err := h.fetchQRStatus(c.Request.Context(), session.DeviceCode)
 	if err != nil {
 		h.logger.Errorf("查询二维码状态失败: %v", err)
 		h.error(c, http.StatusBadGateway, 502, "查询授权状态失败")
 		return
 	}
 
-	var message string
-	switch status.Status {
-	case 0:
-		message = "等待扫码"
-	case 1:
-		message = "扫码成功，等待确认"
-	case 2:
-		message = "确认登录成功"
-	case -2:
-		message = "已取消登录"
-		// 清理会话
-		authSessionsMu.Lock()
-		delete(authSessions, req.SessionID)
-		authSessionsMu.Unlock()
-	default:
-		message = fmt.Sprintf("未知状态: %d", status.Status)
+	// 并发轮询可能乱序返回。空响应或较早的等待状态都不能覆盖已扫码或终态。
+	authSessionsMu.Lock()
+	if reported != nil && (session.lastStatus == 0 || session.lastStatus == 1 && *reported != 0) {
+		session.lastStatus = *reported
 	}
+	status := session.lastStatus
+	if status == -2 {
+		delete(authSessions, req.SessionID)
+	}
+	authSessionsMu.Unlock()
 
-	h.success(c, gin.H{
-		"status": status.Status,
-	}, message)
+	h.success(c, gin.H{"status": status}, qrStatusMessages[status])
 }
 
 // loadAuthSession 所有授权入口共用身份和有效期检查，不允许跨用户轮询或交换凭据。
